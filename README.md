@@ -4,6 +4,9 @@ A **Vue 3 + TypeScript** interactive isometric 2D visualizer for **Slotted Angle
 
 **🎓 This project is structured to teach Vue.js concepts from beginner to intermediate level.** Each section below highlights key Vue patterns used.
 
+## Live here
+https://slotted-angle-rack-visualizer.vercel.app/
+
 ## Features
 
 - **Isometric 2D illustration** of the rack with 4 slotted angle pillars
