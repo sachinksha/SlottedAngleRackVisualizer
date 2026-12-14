@@ -28,7 +28,6 @@ const SIN = Math.sin(ISO_ANGLE)
 // Canvas sizing constants
 const BASE_CANVAS_W = 720
 const BASE_CANVAS_H = 680
-const PAD = 60
 const MAX_CANVAS_W = 720
 
 interface DragState {
@@ -97,40 +96,44 @@ onUnmounted(() => {
   cleanupResizeObserver()
 })
 
-// Recompute SC / OX / OY from store dims using dynamic canvas size
+// Room around the rack for the dimension lines and labels, and for the title.
+const DIM_MARGIN = 56
+const TITLE_H = 40
+
+// Project a point with the rack turned about its own centre, at scale 1, before
+// it is placed on the canvas. Canvas y grows downwards, so a larger y is nearer
+// the viewer (we look down on the rack from above).
+function project(x: number, y: number, z: number): [number, number] {
+  const { widthIn: w, depthIn: d } = store.dimensions
+  const rot = ((store.rotationDeg ?? 0) * Math.PI) / 180
+  const dx = x - w / 2, dy = y - d / 2
+  const rx = dx * Math.cos(rot) - dy * Math.sin(rot)
+  const ry = dx * Math.sin(rot) + dy * Math.cos(rot)
+  return [(rx - ry) * COS, (rx + ry) * SIN - z]
+}
+
+// Recompute SC / OX / OY so the whole rack, at any rotation, fits the canvas.
 function getLayout() {
-  const { heightIn, widthIn, depthIn } = store.dimensions
+  const { heightIn: h, widthIn: w, depthIn: d } = store.dimensions
   const cw = canvasWidth.value
   const ch = canvasHeight.value
-  const rot = ((store.rotationDeg ?? 0) * Math.PI) / 180
-  // heuristic extra padding to avoid clipping when rotated
-  const extraSpan = Math.abs(Math.sin(rot)) * (widthIn + depthIn)
-  const effectivePAD = PAD + extraSpan * 0.5
-  const approxHeightUnits = heightIn + (widthIn + depthIn) * SIN + extraSpan * 0.2
-  const approxWidthUnits = (widthIn + depthIn) * COS + extraSpan * 0.2
-  const scByH = (ch - effectivePAD * 2) / approxHeightUnits
-  const scByW = (cw - effectivePAD * 2) / approxWidthUnits
-  const SC = Math.max(0.2, Math.min(4.5, scByH, scByW))
-  const OX = cw / 2
-  const OY = ch - effectivePAD - (widthIn + depthIn) * SC * SIN
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity
+  for (const x of [0, w]) for (const y of [0, d]) for (const z of [0, h]) {
+    const [px, py] = project(x, y, z)
+    minX = Math.min(minX, px); maxX = Math.max(maxX, px)
+    minY = Math.min(minY, py); maxY = Math.max(maxY, py)
+  }
+  const scByW = (cw - DIM_MARGIN * 2) / Math.max(1, maxX - minX)
+  const scByH = (ch - TITLE_H - DIM_MARGIN * 2) / Math.max(1, maxY - minY)
+  const SC = Math.max(0.2, Math.min(4.5, scByW, scByH))
+  const OX = cw / 2 - ((minX + maxX) / 2) * SC
+  const OY = TITLE_H + (ch - TITLE_H) / 2 - ((minY + maxY) / 2) * SC
   return { SC, OX, OY }
 }
 
 function toCanvas(x: number, y: number, z: number, SC: number, OX: number, OY: number): [number, number] {
-  try {
-    const rot = ((store.rotationDeg ?? 0) * Math.PI) / 180
-    const rx = x * Math.cos(rot) - y * Math.sin(rot)
-    const ry = x * Math.sin(rot) + y * Math.cos(rot)
-    const px = (rx - ry) * COS * SC
-    const py = -(rx + ry) * SIN * SC + z * SC
-    return [OX + px, OY - py]
-  } catch (err) {
-    // fallback to original isometric projection if rotation fails
-    console.error('Rotation projection failed, falling back to default projection', err)
-    const px = (x - y) * COS * SC
-    const py = -(x + y) * SIN * SC + z * SC
-    return [OX + px, OY - py]
-  }
+  const [px, py] = project(x, y, z)
+  return [OX + px * SC, OY + py * SC]
 }
 
 function draw() {
@@ -161,6 +164,17 @@ function draw() {
   const cw = canvasWidth.value
   const ch = canvasHeight.value
 
+  // Corners of the floor, placed on the canvas. Dimension lines go on the
+  // outermost corners and the nearest edges, whichever way the rack is turned.
+  const corners = [[0, 0], [w, 0], [w, d], [0, d]].map(([x, y]) => ({ x, y, p: tc(x, y, 0) }))
+  const byX = [...corners].sort((a, b) => a.p[0] - b.p[0])
+  const byDepth = [...corners].sort((a, b) => a.p[1] - b.p[1])
+  const leftC = byX[0], rightC = byX[3], nearC = byDepth[3], farC = byDepth[0]
+  const nextTo = (c: { x: number; y: number }) => corners.filter((o) => (o.x === c.x) !== (o.y === c.y))
+  // Shelf labels and handles sit on the far edge that runs to the right.
+  const farRight = nextTo(farC).sort((a, b) => b.p[0] - a.p[0])[0]
+  const labelEdge = { x: (farC.x + farRight.x) / 2, y: (farC.y + farRight.y) / 2 }
+
   ctx.clearRect(0, 0, cw, ch)
   ctx.fillStyle = '#f1f5f9'
   ctx.fillRect(0, 0, cw, ch)
@@ -182,18 +196,40 @@ function draw() {
     ctx.strokeStyle = stroke; ctx.lineWidth = lw; ctx.stroke()
   }
 
+  // The vertical sides of a box [x0,x1]×[y0,y1], each given by its bottom edge,
+  // keeping only those facing the viewer: a side faces us when its middle sits
+  // lower on the canvas than the box's middle. Sorted far to near.
+  type Side = { a: [number, number]; b: [number, number]; leftLit: boolean }
+  function visibleSides(x0: number, y0: number, x1: number, y1: number): Side[] {
+    const [cx, cy] = tc((x0 + x1) / 2, (y0 + y1) / 2, 0)
+    const edges: [[number, number], [number, number]][] = [
+      [[x0, y0], [x1, y0]], [[x1, y0], [x1, y1]], [[x1, y1], [x0, y1]], [[x0, y1], [x0, y0]],
+    ]
+    const sides: (Side & { depth: number })[] = []
+    for (const [a, b] of edges) {
+      const [mx, my] = tc((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, 0)
+      if (my - cy > 1e-6) sides.push({ a, b, leftLit: mx < cx, depth: my })
+    }
+    return sides.sort((p, q) => p.depth - q.depth)
+  }
+
+  function sideFace(s: Side, z0: number, z1: number): [number, number][] {
+    return [tc(s.a[0], s.a[1], z0), tc(s.b[0], s.b[1], z0), tc(s.b[0], s.b[1], z1), tc(s.a[0], s.a[1], z1)]
+  }
+
   function drawPillar(bx: number, by: number) {
-    drawFace([tc(bx,by,0), tc(bx+pt,by,0), tc(bx+pt,by,h), tc(bx,by,h)], '#4b5563', '#111827', 0.7)
-    drawFace([tc(bx+pt,by,0), tc(bx+pt,by+pt,0), tc(bx+pt,by+pt,h), tc(bx+pt,by,h)], '#374151', '#111827', 0.7)
+    for (const side of visibleSides(bx, by, bx + pt, by + pt)) {
+      drawFace(sideFace(side, 0, h), side.leftLit ? '#4b5563' : '#374151', '#111827', 0.7)
+      // Slots: small holes every 2" up the side, a fifth of the way along it.
+      const t0 = 0.2, t1 = Math.min(0.9, 0.2 + 0.5 / pt)
+      const at = (t: number): [number, number] =>
+        [side.a[0] + (side.b[0] - side.a[0]) * t, side.a[1] + (side.b[1] - side.a[1]) * t]
+      const [p0, p1] = [at(t0), at(t1)]
+      for (let hz = 2; hz < h - 2; hz += 2) {
+        drawFace([tc(p0[0],p0[1],hz-0.6), tc(p1[0],p1[1],hz-0.6), tc(p1[0],p1[1],hz+0.6), tc(p0[0],p0[1],hz+0.6)], '#1f2937', '#0d1117', 0.4)
+      }
+    }
     drawFace([tc(bx,by,h), tc(bx+pt,by,h), tc(bx+pt,by+pt,h), tc(bx,by+pt,h)], '#d1d5db', '#111827', 0.7)
-    for (let hz = 2; hz < h - 2; hz += 2) {
-      const hx = bx + pt * 0.2
-      drawFace([tc(hx,by,hz-0.6), tc(hx+0.5,by,hz-0.6), tc(hx+0.5,by,hz+0.6), tc(hx,by,hz+0.6)], '#1f2937', '#0d1117', 0.4)
-    }
-    for (let hz = 2; hz < h - 2; hz += 2) {
-      const hy = by + pt * 0.2
-      drawFace([tc(bx+pt,hy,hz-0.6), tc(bx+pt,hy+0.5,hz-0.6), tc(bx+pt,hy+0.5,hz+0.6), tc(bx+pt,hy,hz+0.6)], '#111827', '#0d1117', 0.3)
-    }
   }
 
   function drawPlate(posIn: number, plateId: string) {
@@ -204,8 +240,9 @@ function draw() {
     const FRONT = hov ? '#fbbf24' : '#4ade80'
     const SIDE = hov ? '#f59e0b' : '#22c55e'
     const GRID = hov ? '#b45309' : '#15803d'
-    drawFace([tc(px0,py0,z), tc(px1,py0,z), tc(px1,py0,zt), tc(px0,py0,zt)], FRONT, '#111827', 0.8)
-    drawFace([tc(px1,py0,z), tc(px1,py1,z), tc(px1,py1,zt), tc(px1,py0,zt)], SIDE, '#111827', 0.8)
+    for (const side of visibleSides(px0, py0, px1, py1)) {
+      drawFace(sideFace(side, z, zt), side.leftLit ? FRONT : SIDE, '#111827', 0.8)
+    }
     drawFace([tc(px0,py0,zt), tc(px1,py0,zt), tc(px1,py1,zt), tc(px0,py1,zt)], TOP, '#111827', 0.8)
     const nb = Math.max(1, Math.floor((px1-px0)/6))
     for (let b = 1; b < nb; b++) {
@@ -219,7 +256,7 @@ function draw() {
       ctx.beginPath(); const [ax,ay]=tc(px0,by2,zt); const [bx2,by22]=tc(px1,by2,zt)
       ctx.moveTo(ax,ay); ctx.lineTo(bx2,by22); ctx.strokeStyle=GRID; ctx.lineWidth=0.5; ctx.stroke()
     }
-    const [hcx,hcy] = tc((px0+px1)/2, py0, zt+0.3)
+    const [hcx,hcy] = tc(labelEdge.x, labelEdge.y, zt+0.3)
     ctx.beginPath(); ctx.arc(hcx,hcy,hov?6:4,0,Math.PI*2)
     ctx.fillStyle=hov?'#f59e0b':'#d1d5db'; ctx.fill()
     ctx.strokeStyle='#111827'; ctx.lineWidth=1; ctx.stroke()
@@ -262,28 +299,37 @@ function draw() {
   ctx.beginPath(); ctx.moveTo(s0x,s0y); ctx.lineTo(s1x,s1y); ctx.lineTo(s2x,s2y); ctx.lineTo(s3x,s3y)
   ctx.closePath(); ctx.fill(); ctx.globalAlpha=1; ctx.restore()
 
-  // Back pillars → plates → front pillars
-  drawPillar(0, d-pt); drawPillar(w-pt, d-pt)
+  // Pillars behind the rack's middle → shelves (bottom up) → pillars in front.
+  const depthOf = (x: number, y: number) => tc(x, y, 0)[1]
+  const midDepth = depthOf(w / 2, d / 2)
+  const pillars = [[0, 0], [w - pt, 0], [w - pt, d - pt], [0, d - pt]]
+    .map(([x, y]) => ({ x, y, depth: depthOf(x + pt / 2, y + pt / 2) }))
+    .sort((a, b) => a.depth - b.depth)
+  for (const p of pillars) if (p.depth < midDepth) drawPillar(p.x, p.y)
   for (const pl of plates) drawPlate(pl.positionIn, pl.id)
-  drawPillar(0, 0); drawPillar(w-pt, 0)
+  for (const p of pillars) if (p.depth >= midDepth) drawPillar(p.x, p.y)
 
   // Dimension lines
   if (plates.length > 0) {
-    const [gx,gy]=tc(0,0,0),[px,py]=tc(0,0,plates[0].positionIn)
+    const [gx,gy]=tc(leftC.x,leftC.y,0),[px,py]=tc(leftC.x,leftC.y,plates[0].positionIn)
     dimLine(gx,gy,px,py,fmt(plates[0].positionIn,unit),22,-1)
   }
-  { const [bx,by]=tc(0,0,0),[tx,ty]=tc(0,0,h); dimLine(bx,by,tx,ty,fmt(h,unit),46,-1) }
+  { const [bx,by]=tc(leftC.x,leftC.y,0),[tx,ty]=tc(leftC.x,leftC.y,h); dimLine(bx,by,tx,ty,fmt(h,unit),46,-1) }
   for (let i=0;i<plates.length-1;i++) {
     const gap=plates[i+1].positionIn-(plates[i].positionIn+pth)
-    const [lx1,ly1]=tc(w,0,plates[i].positionIn+pth),[lx2,ly2]=tc(w,0,plates[i+1].positionIn)
+    const [lx1,ly1]=tc(rightC.x,rightC.y,plates[i].positionIn+pth),[lx2,ly2]=tc(rightC.x,rightC.y,plates[i+1].positionIn)
     dimLine(lx1,ly1,lx2,ly2,fmt(gap,unit),16,1)
   }
-  { const [ax,ay]=tc(0,0,0),[bx,by]=tc(w,0,0); dimLine(ax,ay,bx,by,fmt(w,unit),12,1) }
-  { const [ax,ay]=tc(w,0,0),[bx,by]=tc(w,d,0); dimLine(ax,ay,bx,by,fmt(d,unit),12,1) }
+  // Width and depth along the two floor edges nearest the viewer, offset downwards.
+  for (const o of nextTo(nearC)) {
+    const [ax,ay]=nearC.p,[bx,by]=o.p
+    const side: 1|-1 = (bx-ax) >= 0 ? 1 : -1
+    dimLine(ax,ay,bx,by,fmt(o.x===nearC.x ? d : w,unit),12,side)
+  }
 
   // Plate height labels
   for (const pl of plates) {
-    const [px,py]=tc(w/2+pt,0,pl.positionIn+pth)
+    const [px,py]=tc(labelEdge.x,labelEdge.y,pl.positionIn+pth)
     const label=`${fmt(pl.positionIn,unit)}${pl.isManual?' ✱':''}`
     ctx.save(); ctx.font='bold 9px Inter,system-ui,sans-serif'; ctx.textAlign='center'; ctx.textBaseline='bottom'
     const tw=ctx.measureText(label).width+6
@@ -293,7 +339,7 @@ function draw() {
 
   // Title
   ctx.save(); ctx.fillStyle='#1e293b'; ctx.font='bold 12px Inter,system-ui,sans-serif'; ctx.textAlign='left'
-  ctx.fillText(`${fmt(w,unit)} W × ${fmt(d,unit)} D × ${fmt(h,unit)} H · ${plates.length} shelf${plates.length!==1?'s':''}`,12,18)
+  ctx.fillText(`${fmt(w,unit)} W × ${fmt(d,unit)} D × ${fmt(h,unit)} H · ${plates.length} ${plates.length!==1?'shelves':'shelf'}`,12,18)
   ctx.font='10px Inter,system-ui,sans-serif'; ctx.fillStyle='#64748b'
   ctx.fillText('4 slotted angle pillars · drag shelves to reposition · ✱ = manual',12,33)
   ctx.restore()
