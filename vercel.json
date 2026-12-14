@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "redirects": [
+    {
+      "source": "/(.*)",
+      "destination": "https://slotted-angle-racks.sachinkiranshah.com/$1",
+      "permanent": true
+    }
+  ]
+}
