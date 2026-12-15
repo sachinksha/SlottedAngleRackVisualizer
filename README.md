@@ -444,6 +444,16 @@ Test with DevTools → Toggle Device Toolbar → Try different screen sizes.
 
 ---
 
+## Versions
+
+Each release has a version number (`version` in package.json) and a git tag like `v1.2.0`. The app shows it under the controls, with the exact commit in its tooltip. Every push to `main` still deploys; the commit tells those deploys apart, and the version names the releases worth naming.
+
+- **Patch** (1.0.**1**): fixes only.
+- **Minor** (1.**1**.0): something new or changed that users would notice.
+- **Major** (**2**.0.0): breaks something users had: exported JSON files that no longer load.
+
+To release, with everything committed: `npm version patch` (or `minor`, `major`) updates package.json, commits and tags it; then `git push --follow-tags`. Pushing a tag on its own never deploys.
+
 ## License
 
 GPL 3

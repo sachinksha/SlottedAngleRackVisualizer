@@ -35,6 +35,7 @@
           @exportPng="handleExportPng"
           @exportPdf="handleExportPdf"
         />
+        <p class="mt-4 mb-2 text-center text-xs text-slate-400" :title="`Build ${appBuild}`">v{{ appVersion }}</p>
       </aside>
     </main>
   </div>
@@ -101,4 +102,8 @@ function handleExportPdf() {
   </body></html>`)
   win.document.close()
 }
+
+// Shown under the controls; set at build time (vite.config.ts).
+const appVersion = __APP_VERSION__
+const appBuild = __APP_BUILD__
 </script>
